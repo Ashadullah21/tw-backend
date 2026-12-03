@@ -63,8 +63,11 @@ class YtDlpService
      */
     private function runYtDlp(string $url): string
     {
+        // Normalize custom/future subdomains (e.g. app.x.com, m.twitter.com) so yt-dlp's extractor always matches
+        $normalizedUrl = $this->normalizeHostForYtDlp($url);
+
         // Sanitize the URL to prevent shell injection
-        $escapedUrl = escapeshellarg($url);
+        $escapedUrl = escapeshellarg($normalizedUrl);
 
         // Check if cookies.txt exists in storage/app/cookies.txt to bypass Twitter guest blocks
         $cookiesPath = storage_path('app/cookies.txt');
@@ -164,8 +167,9 @@ class YtDlpService
     {
         $formats = $data['formats'] ?? [];
 
-        // Build a map of height → best format for that height
-        $byHeight = [];
+        // Build a map of height → best format for that height (prefer >= MIN_HEIGHT, fallback to smaller if needed)
+        $byHeight      = [];
+        $smallByHeight = [];
 
         foreach ($formats as $format) {
             $height = $format['height'] ?? null;
@@ -178,16 +182,11 @@ class YtDlpService
                 continue;
             }
 
-            // Skip heights below our minimum
-            if ($height < self::MIN_HEIGHT) {
-                continue;
-            }
-
-            // Prefer video-only (vcodec set, acodec 'none'); fall back to combined
-            $existing = $byHeight[$height] ?? null;
+            $targetMap = $height < self::MIN_HEIGHT ? 'smallByHeight' : 'byHeight';
+            $existing  = ${$targetMap}[$height] ?? null;
 
             if ($existing === null) {
-                $byHeight[$height] = $format;
+                ${$targetMap}[$height] = $format;
             } else {
                 // Prefer video-only streams over combined streams
                 $isVideoOnly = ($format['acodec'] ?? '') === 'none' &&
@@ -195,9 +194,13 @@ class YtDlpService
                                $format['vcodec'] !== 'none';
 
                 if ($isVideoOnly) {
-                    $byHeight[$height] = $format;
+                    ${$targetMap}[$height] = $format;
                 }
             }
+        }
+
+        if (empty($byHeight) && !empty($smallByHeight)) {
+            $byHeight = $smallByHeight;
         }
 
         // Build quality array, aligned to our desired quality ladder
@@ -260,11 +263,36 @@ class YtDlpService
     }
 
     /**
+     * Normalize future/mobile subdomains (e.g. app.x.com, m.twitter.com) to canonical x.com/twitter.com for yt-dlp.
+     */
+    private function normalizeHostForYtDlp(string $url): string
+    {
+        $host = parse_url($url, PHP_URL_HOST);
+        if (!is_string($host) || $host === '') {
+            return $url;
+        }
+
+        $lowerHost = strtolower($host);
+        if (str_ends_with($lowerHost, '.x.com') && !in_array($lowerHost, ['www.x.com', 'mobile.x.com'], true)) {
+            return preg_replace('/^(https?:\/\/)' . preg_quote($host, '/') . '/i', '$1x.com', $url, 1) ?? $url;
+        }
+
+        if (str_ends_with($lowerHost, '.twitter.com') && !in_array($lowerHost, ['www.twitter.com', 'mobile.twitter.com'], true)) {
+            return preg_replace('/^(https?:\/\/)' . preg_quote($host, '/') . '/i', '$1twitter.com', $url, 1) ?? $url;
+        }
+
+        return $url;
+    }
+
+    /**
      * Extract the Tweet ID from a Twitter/X URL.
      */
     private function getTweetId(string $url): ?string
     {
-        if (preg_match('/status\/(\d+)/i', $url, $matches)) {
+        if (preg_match('/(?:status(?:es)?|posts?)\/(\d+)/i', $url, $matches)) {
+            return $matches[1];
+        }
+        if (preg_match('/[?&](?:tweet_id|status_id|id)=(\d+)/i', $url, $matches)) {
             return $matches[1];
         }
         return null;
@@ -339,22 +367,30 @@ class YtDlpService
                 return null;
             }
 
-            // Find video or animated gif in mediaDetails
+            // Find video or animated gif in mediaDetails (respect /video/N if specified)
             $mediaDetails = $data['mediaDetails'] ?? [];
-            $videoMedia = null;
+            $videoMedias  = [];
 
             foreach ($mediaDetails as $media) {
                 $type = $media['type'] ?? '';
                 if (($type === 'video' || $type === 'animated_gif') && isset($media['video_info'])) {
-                    $videoMedia = $media;
-                    break;
+                    $videoMedias[] = $media;
                 }
             }
 
-            if (!$videoMedia) {
+            if (empty($videoMedias)) {
                 Log::info("No video media found in syndication data for Tweet ID: {$tweetId}");
                 return null;
             }
+
+            $videoIndex = 0;
+            if (preg_match('/\/video\/(\d+)/i', $url, $videoMatch)) {
+                $requestedIndex = max(0, (int)$videoMatch[1] - 1);
+                if (isset($videoMedias[$requestedIndex])) {
+                    $videoIndex = $requestedIndex;
+                }
+            }
+            $videoMedia = $videoMedias[$videoIndex];
 
             $title = $data['text'] ?? 'Twitter Video';
             // Clean up titles (sometimes Twitter appends the t.co URL at the end of text)
@@ -379,8 +415,9 @@ class YtDlpService
                 return null;
             }
 
-            // Parse heights and map them
-            $byHeight = [];
+            // Parse heights and map them (prefer >= MIN_HEIGHT, fall back to smaller clips if none meet MIN_HEIGHT)
+            $byHeight      = [];
+            $smallByHeight = [];
             foreach ($mp4Variants as $variant) {
                 $vUrl = $variant['url'];
                 $height = null;
@@ -407,15 +444,15 @@ class YtDlpService
                     $height = 360;
                 }
 
-                if ($height < self::MIN_HEIGHT) {
-                    continue;
-                }
-
-                // Save or overwrite if higher bitrate
-                $existing = $byHeight[$height] ?? null;
+                $targetMap = $height < self::MIN_HEIGHT ? 'smallByHeight' : 'byHeight';
+                $existing  = ${$targetMap}[$height] ?? null;
                 if ($existing === null || ($variant['bitrate'] ?? 0) > ($existing['bitrate'] ?? 0)) {
-                    $byHeight[$height] = $variant;
+                    ${$targetMap}[$height] = $variant;
                 }
+            }
+
+            if (empty($byHeight)) {
+                $byHeight = $smallByHeight;
             }
 
             if (empty($byHeight)) {
